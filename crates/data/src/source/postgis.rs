@@ -278,6 +278,16 @@ fn err(e: postgres::Error) -> DataError {
     if refused_login(&e) { DataError::Login(message) } else { DataError::Format(message) }
 }
 
+/// Whether the server gave an answer to this connection attempt, so that trying another address
+/// would only hide it: a refused login, any DbError, or an authentication or TLS failure that only
+/// a reached server causes. `tokio-postgres` keeps its error kinds private, so the last two are
+/// the Display text of its Authentication and Tls kinds.
+fn server_answered(e: &postgres::Error) -> bool {
+    refused_login(e)
+        || e.as_db_error().is_some()
+        || matches!(e.to_string().as_str(), "authentication error" | "error performing TLS handshake")
+}
+
 // ---------------------------------------------------------------------------------------------
 // Connections
 
@@ -747,6 +757,45 @@ fn connect_error(e: postgres::Error) -> DataError {
     if refused_login(&e) { DataError::Login(message) } else { DataError::Format(message) }
 }
 
+/// The cause of a failure that wasn't the server's answer, without the library's generic "error
+/// connecting to server" prefix.
+fn attempt_cause(e: &postgres::Error) -> String {
+    std::error::Error::source(e).map(ToString::to_string).unwrap_or_else(|| e.to_string())
+}
+
+/// Where a candidate connects (its address, then its port), for the message that names each
+/// address that failed.
+fn attempt_address(config: &postgres::Config) -> String {
+    let host = match (config.get_hostaddrs().first(), config.get_hosts().first()) {
+        (Some(addr), _) => addr.to_string(),
+        (None, Some(postgres::config::Host::Tcp(name))) => name.clone(),
+        #[cfg(unix)]
+        (None, Some(postgres::config::Host::Unix(path))) => path.display().to_string(),
+        _ => "localhost".into(),
+    };
+    let port = config.get_ports().first().copied().unwrap_or(5432);
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// The error after every address tried failed without a server answer: the library's error when
+/// there was one address, each address with its own cause when there were several, as libpq
+/// reports them.
+fn connect_failures(failures: Vec<(String, postgres::Error)>) -> DataError {
+    let mut failures = failures.into_iter();
+    let Some((address, error)) = failures.next() else {
+        return DataError::Format("no host to connect to".into());
+    };
+    let rest = failures.collect::<Vec<_>>();
+    if rest.is_empty() {
+        return connect_error(error);
+    }
+    let mut message = format!("{address}: {}", attempt_cause(&error));
+    for (address, error) in rest {
+        message.push_str(&format!("; {address}: {}", attempt_cause(&error)));
+    }
+    DataError::Format(message)
+}
+
 /// Connects with `config` over `tls`, setting up the session: read only unless `writable`, the
 /// statement timeout, full float precision, and dates as ISO text in UTC. The second value says
 /// whether the connection is unencrypted (`sslmode=disable`, or `prefer` when the server offered
@@ -756,7 +805,7 @@ fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Resul
         Tls::Disable => None,
         Tls::Unverified | Tls::Verified(_) => Some(rustls_config(tls)?),
     };
-    let mut last_error = None;
+    let mut failures: Vec<(String, postgres::Error)> = Vec::new();
     for candidate in connect_candidates(config) {
         let handshake = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let attempt = match &tls_config {
@@ -767,10 +816,10 @@ fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Resul
         let mut client = match attempt {
             Ok(client) => client,
             Err(e) => {
-                if refused_login(&e) || e.as_db_error().is_some() {
+                if server_answered(&e) {
                     return Err(connect_error(e));
                 }
-                last_error = Some(e);
+                failures.push((attempt_address(&candidate), e));
                 continue;
             }
         };
@@ -789,7 +838,7 @@ fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Resul
             .map_err(err)?;
         return Ok((client, plain));
     }
-    Err(last_error.map(connect_error).unwrap_or_else(|| DataError::Format("no host to connect to".into())))
+    Err(connect_failures(failures))
 }
 
 /// Tracks whether the final socket connected by `tokio-postgres` completed a TLS handshake,
@@ -4047,10 +4096,42 @@ mod tests {
         let candidates = connect_candidates(&config);
         assert_eq!(candidates.len(), addresses.len().max(1));
         for (candidate, addr) in candidates.iter().zip(&addresses) {
-            assert_eq!(candidate.get_ssl_mode(), postgres::config::SslMode::Require);
-            assert_eq!(candidate.get_ports().first(), Some(&5432));
-            assert_eq!(candidate.get_hosts().len(), 1);
+            assert_eq!(candidate.get_hosts(), &[postgres::config::Host::Tcp("localhost".into())]);
             assert_eq!(candidate.get_hostaddrs(), std::slice::from_ref(addr));
+            assert_eq!(candidate.get_ports(), &[5432]);
+            assert_eq!(candidate.get_ssl_mode(), postgres::config::SslMode::Require);
         }
+    }
+
+    #[test]
+    fn connect_candidates_pair_each_hostaddr_with_its_host_and_port() {
+        let (pair, _) = config("host=a.example,b.example hostaddr=10.0.0.1,10.0.0.2 port=5433,5434 user=me sslmode=verify-full").unwrap();
+        let candidates = connect_candidates(&pair);
+        let expected = [("a.example", [10, 0, 0, 1], 5433), ("b.example", [10, 0, 0, 2], 5434)];
+        assert_eq!(candidates.len(), expected.len());
+        for (candidate, (name, octets, port)) in candidates.iter().zip(expected) {
+            assert_eq!(candidate.get_hosts(), &[postgres::config::Host::Tcp(name.into())]);
+            assert_eq!(candidate.get_hostaddrs(), &[std::net::IpAddr::from(octets)]);
+            assert_eq!(candidate.get_ports(), &[port]);
+            assert_eq!(candidate.get_ssl_mode(), postgres::config::SslMode::Require);
+        }
+        // A port count that fits neither one port nor the addresses is left for the driver to reject.
+        let (odd, _) = config("hostaddr=10.0.0.1,10.0.0.2 port=5433,5434,5435 user=me").unwrap();
+        assert_eq!(connect_candidates(&odd).len(), 1);
+    }
+
+    #[test]
+    fn connect_client_reports_every_address_that_failed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                drop(stream);
+            }
+        });
+        let (config, tls) = config(&format!("host=127.0.0.1,127.0.0.1 port={port} user=me dbname=me sslmode=disable")).unwrap();
+        let error = connect_client(&config, &tls, false).err().unwrap().to_string();
+        server.join().unwrap();
+        assert_eq!(error.matches(&format!("127.0.0.1:{port}:")).count(), 2, "{error}");
     }
 }

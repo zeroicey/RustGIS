@@ -50938,6 +50938,40 @@ fn database_login_answer_survives_an_unreachable_address() {
     }
 }
 
+/// An authentication method tokio-postgres cannot answer is the server's answer too: an
+/// unreachable address of the host must not hide it (#5371).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_unsupported_auth_answer_survives_an_unreachable_address() {
+    let server = HeldPostgres::gss();
+    for hosts in ["127.0.0.1,::1", "::1,127.0.0.1"] {
+        let address = format!("postgres:host={hosts} port={} dbname=held user=me sslmode=disable", server.port);
+        let mut s = world();
+        let mut params = serde_json::Map::new();
+        params.insert("connection".into(), serde_json::Value::String(address));
+        params.insert("password".into(), serde_json::Value::String("fixture-wrong".into()));
+        let error = s.run("pg.connect", &serde_json::Value::Object(params)).unwrap_err();
+        assert!(error.contains("unsupported authentication method"), "{hosts}: {error}");
+    }
+}
+
+/// A TLS refusal comes from a reached server, like a login answer: an unreachable address of the
+/// host must not hide it (#5371).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_tls_refusal_survives_an_unreachable_address() {
+    let server = NoTlsPostgres::start();
+    for hosts in ["127.0.0.1,::1", "::1,127.0.0.1"] {
+        let address = format!("postgres:host={hosts} port={} dbname=held user=me sslmode=require", server.port);
+        let mut s = world();
+        let mut params = serde_json::Map::new();
+        params.insert("connection".into(), serde_json::Value::String(address));
+        params.insert("password".into(), serde_json::Value::String("fixture-wrong".into()));
+        let error = s.run("pg.connect", &serde_json::Value::Object(params)).unwrap_err();
+        assert!(error.contains("server does not support TLS"), "{hosts}: {error}");
+    }
+}
+
 /// A typed cache failure survives the SQL adapters; ordinary validation and Cancel stay plain.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[test]
@@ -51096,6 +51130,19 @@ impl HeldPostgres {
     /// As [`HeldPostgres::start`]; with `first_drops`, the first connection is closed without
     /// an answer (an error that isn't the login's).
     fn starting(held: usize, first_drops: bool) -> Self {
+        Self::serving(held, first_drops, 3)
+    }
+
+    /// A server whose every connection asks for GSS authentication (code 7), which tokio-postgres
+    /// does not support: the request itself is the server's answer.
+    fn gss() -> Self {
+        Self::serving(0, false, 7)
+    }
+
+    /// As [`HeldPostgres::start`]; with `first_drops`, the first connection is closed without
+    /// an answer (an error that isn't the login's). `auth` is the authentication method code each
+    /// connection is asked for (3 is a password).
+    fn serving(held: usize, first_drops: bool, auth: u32) -> Self {
         use std::io::{Read, Write};
         use std::sync::atomic::Ordering;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -51126,7 +51173,12 @@ impl HeldPostgres {
                         return;
                     }
                     let mut startup = vec![0; (n - 4) as usize];
-                    if stream.read_exact(&mut startup).is_err() || stream.write_all(b"R\0\0\0\x08\0\0\0\x03").is_err() {
+                    if stream.read_exact(&mut startup).is_err() {
+                        return;
+                    }
+                    let mut ask = vec![b'R', 0, 0, 0, 8];
+                    ask.extend_from_slice(&auth.to_be_bytes());
+                    if stream.write_all(&ask).is_err() || auth != 3 {
                         return;
                     }
                     // A password sent, refused as wrong.
@@ -51166,6 +51218,37 @@ impl HeldPostgres {
 
     fn let_go(&self) {
         self.release.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A stand-in PostgreSQL server that answers "no" to TLS: it reads the client's SSLRequest
+/// and hangs up, so a client that requires TLS gets the server's refusal.
+#[cfg(not(target_arch = "wasm32"))]
+struct NoTlsPostgres {
+    port: u16,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NoTlsPostgres {
+    fn start() -> Self {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = [0; 8];
+                if stream.read_exact(&mut request).is_err() {
+                    continue;
+                }
+                // SSLRequest: length 8, code 80877103; anything else is not a TLS request.
+                if u32::from_be_bytes([request[4], request[5], request[6], request[7]]) == 80877103 {
+                    let _ = stream.write_all(b"N");
+                    let _ = stream.flush();
+                }
+            }
+        });
+        Self { port }
     }
 }
 
