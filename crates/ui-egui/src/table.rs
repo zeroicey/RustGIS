@@ -1000,7 +1000,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                     // The Layers pane's filter box, in an outline of its own among the buttons:
                     // Escape clears it and keeps the cursor, an empty box lets the cursor go,
                     // and the ✕ clears it.
-                    let filter_box = egui::Frame::NONE
+                    let filter_field = egui::Frame::NONE
                         .fill(t.input)
                         .stroke(Stroke::new(1.0, t.input_border))
                         .corner_radius(egui::CornerRadius::same(4))
@@ -1010,12 +1010,13 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                 crate::widgets::search_field(ui, &mut app.table.filter, tl!("Filter rows…"))
                             })
                             .inner
-                        })
-                        .inner;
+                        });
                     // Only what the user did to the filter scrolls the toolbar, not a count
                     // changed by a row clicked or the map moved.
-                    let reveal = filter_box.changed() || (app.table.selected_only && !was_selected_only);
-                    shown_count(app, ui, t, layer_id, key, &filter_box, reveal);
+                    let reveal = filter_field.inner.changed() || (app.table.selected_only && !was_selected_only);
+                    // The whole field, search icon and ✕ included: the text box alone would scroll
+                    // the icon out of view in a narrow toolbar.
+                    shown_count(app, ui, t, layer_id, key, &filter_field.response, reveal);
                 });
             });
         });
